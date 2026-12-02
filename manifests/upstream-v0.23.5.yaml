@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "upstream": {
+    "repo": "NousResearch/hermes-agent",
+    "ref": "v0.23.5",
+    "commit": "a428f5344f777ccafe389c79d5b09384abef1437"
+  },
+  "notes_en": "Opt-in Telegram userbot compatibility port. This manifest exports only patch 079.",
+  "notes_ru": "Совместимость Telegram userbot. Этот манифест содержит только опциональный патч 079.",
+  "patches": [
+    {
+      "id": "telegram-userbot-platform-plugin",
+      "file": "patches/v0.23.5/079-telegram-userbot-platform-plugin.patch",
+      "title_en": "Telegram MTProto userbot platform plugin",
+      "title_ru": "Telegram MTProto userbot platform plugin",
+      "description_en": "Adds an experimental, opt-in telegram_userbot platform plugin backed by Telethon with profile-local locked sessions, deny-by-default sender/chat allowlists before gateway dispatch, fail-closed approvals, text/reply/edit/typing/media support, and no changes to the official Bot API adapter.",
+      "description_ru": "Добавляет experimental opt-in platform plugin telegram_userbot на базе Telethon с profile-local locked sessions, deny-by-default allowlist до gateway dispatch, fail-closed approvals, text/reply/edit/typing/media и без изменений official Bot API adapter.",
+      "category": "messaging",
+      "track": "local-overlay",
+      "optional": true,
+      "default": false,
+      "depends_on": [],
+      "conflicts_with": [],
+      "status": "exported",
+      "base_upstream": "a428f5344f777ccafe389c79d5b09384abef1437",
+      "refreshed_for": "v0.23.5",
+      "verification": {
+        "focused_tests": [
+          "tests/plugins/test_telegram_userbot_platform_plugin.py",
+          "tests/providers/test_plugin_discovery.py",
+          "tests/gateway/test_platform_registry.py",
+          "tests/gateway/test_status_command.py",
+          "tests/gateway/test_telegram_userbot_admission.py",
+          "tests/gateway/test_telegram_userbot_approval.py",
+          "tests/gateway/test_telegram_userbot_failed_delivery.py",
+          "tests/gateway/test_telegram_userbot_settlement.py",
+          "tests/gateway/test_telegram_userbot_startup_replay.py",
+          "tests/gateway/test_telegram_userbot_suppression.py",
+          "tests/gateway/test_duplicate_user_message.py",
+          "tests/gateway/test_preagent_setup_timeout.py"
+        ]
+      },
+      "base": "v0.23.5",
+      "sha256": "3a5c1cf0c1edd6c3836356affd3d1168a1f646ad96c91fba5a7a745481886da8",
+      "last_verified": "2026-12-02"
+    }
+  ]
+}
