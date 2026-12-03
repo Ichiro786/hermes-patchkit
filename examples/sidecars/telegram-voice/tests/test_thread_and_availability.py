@@ -371,3 +371,32 @@ async def test_caller_id_is_rejected_on_ordinary_calls(rig):
         assert resp.status == 400 and manager.state == "idle"
     finally:
         await client.close()
+
+
+class CountingFlag(FakeFlag):
+    def __init__(self, value):
+        super().__init__(value)
+        self.reads = 0
+
+    def get(self):
+        self.reads += 1
+        return super().get()
+
+
+async def test_with_keep_on_the_flag_is_never_read_so_a_handoff_costs_one_cli_call_less(cfg):
+    flag = CountingFlag(True)
+    handoff = Handoff(cfg.lock_path, cfg.handoff_state, flag, wait_s=1.0, poll_s=0.05, keep_on=True)
+    await handoff.acquire()
+    assert flag.reads == 0 and flag.history == [False]
+    await handoff.release()
+    assert flag.history == [False, True] and flag.value is True
+
+
+async def test_without_keep_on_the_flag_is_still_read_and_restored_exactly(cfg):
+    for before in (True, False):
+        flag = CountingFlag(before)
+        handoff = Handoff(cfg.lock_path, cfg.handoff_state, flag, wait_s=1.0, poll_s=0.05)
+        await handoff.acquire()
+        assert flag.reads == 1
+        await handoff.release()
+        assert flag.value is before

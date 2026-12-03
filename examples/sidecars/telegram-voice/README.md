@@ -25,8 +25,9 @@ answering a ringing call). Linux, Python 3.12 for the sidecar.
 `telegram_userbot/main.session.lock` while it is connected. Two processes on one auth key risk `AUTH_KEY_DUPLICATED` and a
 dead session, so the sidecar never overlaps with the adapter. For each call it:
 
-1. remembers `platforms.telegram_userbot.enabled`, sets it to `false` (`hermes config set`); the running gateway applies
-   it live and the adapter disconnects and releases the lock;
+1. sets `platforms.telegram_userbot.enabled` to `false` (`hermes config set`); the running gateway applies it live and the
+   adapter disconnects and releases the lock. With `keep_telegram_on` the previous value is not even read (it is always
+   restored to `true`), which saves one Hermes CLI start of about 4 s; without it the previous value is remembered and restored;
 2. takes the same lock, opens the existing file session (no second session, no string session, no copy), runs
    py-tgcalls 3.x, and bridges the audio to Gemini Live;
 3. sends the summary, closes, releases the lock, and sets the flag back. With `keep_telegram_on` (the default) the flag is

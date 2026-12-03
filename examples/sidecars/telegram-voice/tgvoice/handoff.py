@@ -89,8 +89,13 @@ class Handoff:
             raise HandoffError("session already held by this sidecar")
         if not self.lock_path.parent.is_dir():
             raise HandoffError("session directory missing")
-        previous = await asyncio.to_thread(self.flag.get)
-        restore = True if self.keep_on else previous
+        if self.keep_on:
+            # The flag is always put back to on, so what it was before does not matter: skip reading it.
+            # Each flag call is a Hermes CLI start (about 4 s), which is most of the time before a call rings.
+            previous, restore = True, True
+        else:
+            previous = await asyncio.to_thread(self.flag.get)
+            restore = previous
         self._restore_to = restore
         self._write_state(restore)
         try:
