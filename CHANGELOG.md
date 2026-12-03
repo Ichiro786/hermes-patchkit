@@ -7,6 +7,7 @@ The format follows Keep a Changelog.
 ## [Unreleased]
 
 ### Added
+- Added optional patch `085-telegram-userbot-voice-calls` for Hermes `v0.23.5` (depends on `079`): fail-soft loopback hooks that ring the owner back after a missed call and forward a ringing call to the voice sidecar, with 27 focused tests; and the `examples/sidecars/telegram-voice` sidecar and Hermes plugin (owner-only 1:1 Telegram voice calls over Gemini Live, calls recorded into the assistant's single Telegram thread, systemd user service). See `docs/en/telegram-voice.md`.
 - Added the release-pinned `v2026.9.24` manifest, five named profiles (including an explicit full-runtime profile), and six independently exported patch units while retaining the historical `v2026.8.31` line.
 
 ### Changed

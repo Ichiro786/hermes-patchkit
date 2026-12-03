@@ -5,8 +5,8 @@
     "ref": "v0.23.5",
     "commit": "a428f5344f777ccafe389c79d5b09384abef1437"
   },
-  "notes_en": "Opt-in Telegram userbot compatibility port. This manifest exports only patch 079.",
-  "notes_ru": "Совместимость Telegram userbot. Этот манифест содержит только опциональный патч 079.",
+  "notes_en": "Opt-in Telegram userbot compatibility port. This manifest exports patch 079 and, on top of it, the optional voice-call hooks 085.",
+  "notes_ru": "Совместимость Telegram userbot. Манифест содержит опциональный патч 079 и поверх него опциональные voice-call hooks 085.",
   "patches": [
     {
       "id": "telegram-userbot-platform-plugin",
@@ -43,6 +43,40 @@
       "base": "v0.23.5",
       "sha256": "3a5c1cf0c1edd6c3836356affd3d1168a1f646ad96c91fba5a7a745481886da8",
       "last_verified": "2026-12-02"
+    },
+    {
+      "id": "telegram-userbot-voice-calls",
+      "file": "patches/v0.23.5/085-telegram-userbot-voice-calls.patch",
+      "title_en": "Telegram userbot voice-call hooks (missed-call callback, answer a ringing call)",
+      "title_ru": "Telegram userbot voice-call hooks (missed-call callback, answer a ringing call)",
+      "description_en": "Extends the telegram_userbot platform plugin with two hooks for the optional telegram-voice sidecar (examples/sidecars/telegram-voice): a missed voice call from an allowlisted user asks the loopback sidecar to ring back, and a ringing call from an allowlisted user is forwarded to the sidecar to answer. Both are fail-soft, loopback-only, token-authenticated, never touch the messaging path, and do nothing unless the sidecar is installed and running.",
+      "description_ru": "Adds fail-soft loopback hooks to the telegram_userbot platform plugin for the optional telegram-voice sidecar: missed-call callback and answering a ringing call from an allowlisted user.",
+      "category": "messaging",
+      "track": "local-overlay",
+      "optional": true,
+      "default": false,
+      "depends_on": [
+        "telegram-userbot-platform-plugin"
+      ],
+      "conflicts_with": [],
+      "status": "exported",
+      "base_upstream": "a428f5344f777ccafe389c79d5b09384abef1437",
+      "refreshed_for": "v0.23.5",
+      "verification": {
+        "focused_tests": [
+          "tests/plugins/test_telegram_userbot_voice_calls.py",
+          "tests/plugins/test_telegram_userbot_platform_plugin.py",
+          "tests/gateway/test_telegram_userbot_admission.py",
+          "tests/gateway/test_telegram_userbot_approval.py",
+          "tests/gateway/test_telegram_userbot_failed_delivery.py",
+          "tests/gateway/test_telegram_userbot_settlement.py",
+          "tests/gateway/test_telegram_userbot_startup_replay.py",
+          "tests/gateway/test_telegram_userbot_suppression.py"
+        ]
+      },
+      "base": "v0.23.5",
+      "sha256": "58c4dfd628fb913e436144ad4b4e0fa3bd5dc0ce50472943cf612a2a7b0ecee2",
+      "last_verified": "2026-12-03"
     }
   ]
 }
