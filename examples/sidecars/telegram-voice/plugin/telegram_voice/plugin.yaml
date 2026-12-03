@@ -1,0 +1,16 @@
+name: telegram-voice
+label: Telegram Voice Calls
+kind: standalone
+version: 0.1.0
+manifest_version: 2
+api_version: 1
+description: >
+  Lets the agent place a live Telegram voice call to the owner only, through a
+  local loopback sidecar that holds the userbot session for the duration of the
+  call. Telegram text is unavailable while a call is active.
+author: Hermes PatchKit
+platforms: [linux]
+requires_hermes: ">=0.23.5"
+provides_tools:
+  - telegram_call_owner
+  - telegram_call_status

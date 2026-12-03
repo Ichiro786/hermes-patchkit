@@ -1,0 +1,524 @@
+diff --git a/plugins/platforms/telegram_userbot/adapter.py b/plugins/platforms/telegram_userbot/adapter.py
+index 97336363..0e847f84 100644
+--- a/plugins/platforms/telegram_userbot/adapter.py
++++ b/plugins/platforms/telegram_userbot/adapter.py
+@@ -12,6 +12,7 @@ from __future__ import annotations
+ import asyncio
+ import fcntl
+ import getpass
++import json
+ import logging
+ import mimetypes
+ import os
+@@ -116,6 +117,62 @@ def _coerce_bool(value: Any, default: bool = False) -> bool:
+     return str(value).strip().lower() in {"1", "true", "yes", "on"}
+ 
+ 
++_VOICE_DATA_DEFAULT = Path.home() / ".local" / "state" / "tgvoice"
++_MISSED_CALL_REASON = (
++    "You tried to call me and I could not pick up in time, so I am calling you back now."
++)
++
++
++def _is_missed_phone_call(message: Any) -> bool:
++    action = getattr(message, "action", None)
++    if action is None or type(action).__name__ != "MessageActionPhoneCall":
++        return False
++    if _coerce_bool(getattr(action, "video", False), False):
++        return False
++    return type(getattr(action, "reason", None)).__name__ == "PhoneCallDiscardReasonMissed"
++
++
++def _post_to_voice_sidecar(path: str, payload: dict, ok_word: str) -> str:
++    """POST to the loopback voice sidecar. Returns a short outcome word and never raises or leaks the token."""
++    import urllib.error
++    import urllib.request
++
++    try:
++        data_dir = Path(os.environ.get("TGV_DATA_DIR") or _VOICE_DATA_DEFAULT)
++        token = (data_dir / "sidecar.token").read_text().strip()
++        listen = os.environ.get("TGV_LISTEN") or "127.0.0.1:8798"
++        host = listen.rsplit(":", 1)[0]
++        if not token or host not in {"127.0.0.1", "localhost", "::1", "[::1]"}:
++            return "unavailable"
++        request = urllib.request.Request(f"http://{listen}{path}", data=json.dumps(payload).encode(), method="POST")
++        request.add_header("Authorization", f"Bearer {token}")
++        request.add_header("Content-Type", "application/json")
++        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
++        with opener.open(request, timeout=5) as response:
++            return ok_word if response.status == 202 else f"http_{response.status}"
++    except urllib.error.HTTPError as exc:
++        exc.close()
++        return f"http_{exc.code}"
++    except Exception:
++        return "unreachable"
++
++
++def _request_call_back_sync(caller_id: str) -> str:
++    """Ask the local voice sidecar to ring the owner back after a missed call."""
++    return _post_to_voice_sidecar(
++        "/calls",
++        {"reason": _MISSED_CALL_REASON, "delay_s": 3, "source": "missed_call", "caller_id": _coerce_int(caller_id)},
++        "placed",
++    )
++
++
++def _forward_ringing_call_sync(update: Any) -> str:
++    """Hand a ringing call to the voice sidecar, which answers it. The sidecar re-validates everything."""
++    import base64
++
++    return _post_to_voice_sidecar("/incoming", {"update": base64.b64encode(bytes(update)).decode("ascii")}, "accepted")
++
++
+ def _coerce_int(value: Any) -> Optional[int]:
+     if value is None or value == "":
+         return None
+@@ -468,6 +525,15 @@ class TelegramUserbotAdapter(BasePlatformAdapter):
+                 self._handle_new_message,
+                 events.NewMessage(incoming=True),
+             )
++            try:
++                from telethon.tl import types as _tl_types  # type: ignore[import-not-found]
++
++                self._client.add_event_handler(
++                    self._handle_raw_update,
++                    events.Raw((_tl_types.UpdateNewMessage, _tl_types.UpdatePhoneCall)),
++                )
++            except Exception as exc:
++                logger.warning("[TELEGRAM_USERBOT] missed-call handler not attached (%s)", type(exc).__name__)
+             # Telethon calls these only for sign-in; a saved authorized session needs no TTY.
+             await self._client.start(
+                 phone=lambda: _bootstrap_input("Telegram account phone: ", self.phone),
+@@ -979,6 +1045,51 @@ class TelegramUserbotAdapter(BasePlatformAdapter):
+         finally:
+             _current_pacing_turn.reset(pacing_token)
+ 
++    async def _handle_phone_call_update(self, update: Any) -> None:
++        # A ringing call: this adapter owns the Telegram session, so it sees the ring first. The voice sidecar
++        # takes the session over and answers; the adapter only forwards, and tells the caller it is ringing.
++        call = getattr(update, "phone_call", None)
++        if type(call).__name__ != "PhoneCallRequested" or _coerce_bool(getattr(call, "video", False), False):
++            return
++        caller_id = _as_str(getattr(call, "admin_id", None)).strip()
++        participant_id = _as_str(getattr(call, "participant_id", None)).strip()
++        if not caller_id or self._is_own_user(caller_id) or caller_id not in self.allowed_users:
++            return
++        if self.account_id and participant_id != self.account_id:
++            return
++        outcome = await asyncio.to_thread(_forward_ringing_call_sync, update)
++        if outcome == "accepted":
++            try:
++                from telethon.tl import functions as _tl_functions, types as _tl_types  # type: ignore[import-not-found]
++
++                await self._require_client()(
++                    _tl_functions.phone.ReceivedCallRequest(
++                        peer=_tl_types.InputPhoneCall(id=call.id, access_hash=call.access_hash)
++                    )
++                )
++            except Exception as exc:
++                logger.warning("[TELEGRAM_USERBOT] could not acknowledge the ring (%s)", type(exc).__name__)
++        logger.info("[TELEGRAM_USERBOT] ringing call from an allowlisted user; voice sidecar: %s", outcome)
++
++    async def _handle_raw_update(self, update: Any) -> None:
++        # Telethon's NewMessage skips service messages, which is how a missed call arrives.
++        try:
++            if type(update).__name__ == "UpdatePhoneCall":
++                await self._handle_phone_call_update(update)
++                return
++            message = getattr(update, "message", None)
++            if message is None or not _is_missed_phone_call(message):
++                return
++            if _coerce_bool(getattr(message, "out", False), False):
++                return
++            caller_id = _as_str(getattr(getattr(message, "peer_id", None), "user_id", None)).strip()
++            if not caller_id or self._is_own_user(caller_id) or caller_id not in self.allowed_users:
++                return
++            outcome = await asyncio.to_thread(_request_call_back_sync, caller_id)
++            logger.info("[TELEGRAM_USERBOT] missed call from an allowlisted user; call back: %s", outcome)
++        except Exception as exc:
++            logger.warning("[TELEGRAM_USERBOT] missed-call handling failed (%s)", type(exc).__name__)
++
+     async def _handle_new_message(self, raw_event: Any) -> None:
+         event = self._message_to_event(raw_event)
+         if event is None:
+diff --git a/tests/plugins/test_telegram_userbot_voice_calls.py b/tests/plugins/test_telegram_userbot_voice_calls.py
+new file mode 100644
+index 00000000..8618b224
+--- /dev/null
++++ b/tests/plugins/test_telegram_userbot_voice_calls.py
+@@ -0,0 +1,375 @@
++"""Behavior tests for the Telegram userbot voice-call hooks: missed-call callback and answering a ringing call.
++
++Telethon is not needed: the adapter only inspects class names and calls `bytes(update)`, so light stand-ins with
++the real class names are used. The sidecar is a real loopback HTTP server.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import base64
++import json
++import sys
++import threading
++from datetime import datetime, timezone
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from types import ModuleType, SimpleNamespace
++
++import pytest
++
++OWNER, SPARE = "5001", "5002"
++TOKEN = "tok-SECRET-abcdef"
++
++
++class MessageActionPhoneCall:
++    def __init__(self, reason, video=None):
++        self.reason, self.video = reason, video
++
++
++class PhoneCallDiscardReasonMissed:
++    pass
++
++
++class PhoneCallDiscardReasonHangup:
++    pass
++
++
++class PhoneCallDiscardReasonBusy:
++    pass
++
++
++class PhoneCallRequested:
++    def __init__(self, admin_id=int(OWNER), participant_id=int(SPARE), video=None, call_id=7, access_hash=9):
++        self.admin_id, self.participant_id, self.video = admin_id, participant_id, video
++        self.id, self.access_hash = call_id, access_hash
++
++
++class PhoneCallWaiting(PhoneCallRequested):
++    pass
++
++
++class PhoneCallDiscarded(PhoneCallRequested):
++    pass
++
++
++class UpdatePhoneCall:
++    def __init__(self, phone_call):
++        self.phone_call = phone_call
++
++    def __bytes__(self):
++        return b"TL:" + type(self.phone_call).__name__.encode()
++
++
++class UpdateNewMessage:
++    def __init__(self, message):
++        self.message = message
++
++
++class MessageService:
++    def __init__(self, action, user=OWNER, out=False):
++        self.action, self.out = action, out
++        self.peer_id = SimpleNamespace(user_id=int(user))
++        self.date = datetime.now(timezone.utc)
++
++
++def missed(user=OWNER, video=None, out=False):
++    return UpdateNewMessage(MessageService(MessageActionPhoneCall(PhoneCallDiscardReasonMissed(), video), user, out))
++
++
++class Sidecar:
++    def __init__(self, code=202):
++        outer = self
++        self.code, self.seen = code, []
++
++        class Handler(BaseHTTPRequestHandler):
++            def log_message(self, *args):
++                pass
++
++            def do_POST(self):
++                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
++                outer.seen.append((self.path, self.headers.get("Authorization"), body))
++                self.send_response(outer.code)
++                self.send_header("Content-Type", "application/json")
++                self.end_headers()
++                self.wfile.write(b'{"id":"c1","status":"handing_off"}')
++
++        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
++        self.listen = f"127.0.0.1:{self.server.server_address[1]}"
++        threading.Thread(target=self.server.serve_forever, daemon=True).start()
++
++    def close(self):
++        self.server.shutdown()
++        self.server.server_close()
++
++
++@pytest.fixture
++def adapter_module():
++    from plugins.platforms.telegram_userbot import adapter
++
++    return adapter
++
++
++@pytest.fixture
++def voice_env(tmp_path, monkeypatch):
++    (tmp_path / "sidecar.token").write_text(TOKEN + "\n")
++    monkeypatch.setenv("TGV_DATA_DIR", str(tmp_path))
++    monkeypatch.delenv("TGV_LISTEN", raising=False)
++    return tmp_path
++
++
++@pytest.fixture
++def sidecar(voice_env, monkeypatch):
++    servers = []
++
++    def make(code=202):
++        server = Sidecar(code)
++        servers.append(server)
++        monkeypatch.setenv("TGV_LISTEN", server.listen)
++        return server
++
++    yield make
++    for server in servers:
++        server.close()
++
++
++def make_adapter(adapter_module, allowed=(OWNER,), account=SPARE, client=None):
++    a = object.__new__(adapter_module.TelegramUserbotAdapter)
++    a.allowed_users = set(allowed)
++    a.account_id = account
++    a._client = client
++    return a
++
++
++class RecordingClient:
++    def __init__(self, error=None):
++        self.requests, self.error = [], error
++
++    async def __call__(self, request):
++        if self.error:
++            raise self.error
++        self.requests.append(request)
++
++
++@pytest.fixture
++def fake_telethon(monkeypatch):
++    """Just enough of telethon.tl for ReceivedCallRequest / InputPhoneCall."""
++    class ReceivedCallRequest:
++        def __init__(self, peer):
++            self.peer = peer
++
++    class InputPhoneCall:
++        def __init__(self, id, access_hash):
++            self.id, self.access_hash = id, access_hash
++
++    telethon, tl = ModuleType("telethon"), ModuleType("telethon.tl")
++    functions, phone, types = ModuleType("telethon.tl.functions"), ModuleType("telethon.tl.functions.phone"), ModuleType("telethon.tl.types")
++    phone.ReceivedCallRequest, types.InputPhoneCall = ReceivedCallRequest, InputPhoneCall
++    functions.phone, tl.functions, tl.types, telethon.tl = phone, functions, types, tl
++    for name, module in {"telethon": telethon, "telethon.tl": tl, "telethon.tl.functions": functions,
++                         "telethon.tl.functions.phone": phone, "telethon.tl.types": types}.items():
++        monkeypatch.setitem(sys.modules, name, module)
++
++
++def test_only_a_voice_missed_call_matches(adapter_module):
++    match = adapter_module._is_missed_phone_call
++    assert match(MessageService(MessageActionPhoneCall(PhoneCallDiscardReasonMissed())))
++    for reason in (PhoneCallDiscardReasonBusy(), PhoneCallDiscardReasonHangup(), None):
++        assert not match(MessageService(MessageActionPhoneCall(reason)))
++    assert not match(MessageService(MessageActionPhoneCall(PhoneCallDiscardReasonMissed(), video=True)))
++    assert not match(SimpleNamespace(action=None))
++
++
++def test_callback_request_carries_only_what_the_sidecar_needs(adapter_module, sidecar):
++    server = sidecar()
++    assert adapter_module._request_call_back_sync(OWNER) == "placed"
++    path, auth, body = server.seen[0]
++    assert (path, auth) == ("/calls", f"Bearer {TOKEN}")
++    assert set(body) == {"reason", "delay_s", "source", "caller_id"}
++    assert (body["source"], body["caller_id"], body["delay_s"]) == ("missed_call", int(OWNER), 3)
++
++
++def test_forwarded_ring_is_the_serialised_update_and_nothing_else(adapter_module, sidecar):
++    server = sidecar()
++    update = UpdatePhoneCall(PhoneCallRequested())
++    assert adapter_module._forward_ringing_call_sync(update) == "accepted"
++    path, auth, body = server.seen[0]
++    assert (path, auth) == ("/incoming", f"Bearer {TOKEN}")
++    assert body == {"update": base64.b64encode(bytes(update)).decode()}
++
++
++@pytest.mark.parametrize("code", [403, 409, 410, 429])
++def test_sidecar_refusals_are_reported_not_raised(adapter_module, sidecar, code):
++    sidecar(code)
++    assert adapter_module._forward_ringing_call_sync(UpdatePhoneCall(PhoneCallRequested())) == f"http_{code}"
++    assert adapter_module._request_call_back_sync(OWNER) == f"http_{code}"
++
++
++def test_dead_sidecar_missing_token_or_remote_host_is_harmless(adapter_module, voice_env, monkeypatch):
++    update = UpdatePhoneCall(PhoneCallRequested())
++    monkeypatch.setenv("TGV_LISTEN", "127.0.0.1:9")
++    assert adapter_module._forward_ringing_call_sync(update) == "unreachable"
++    monkeypatch.setenv("TGV_LISTEN", "10.0.0.5:8798")
++    assert adapter_module._forward_ringing_call_sync(update) == "unavailable"
++    (voice_env / "sidecar.token").unlink()
++    monkeypatch.setenv("TGV_LISTEN", "127.0.0.1:9")
++    assert adapter_module._forward_ringing_call_sync(update) == "unreachable"
++
++
++def test_the_token_never_appears_in_an_outcome(adapter_module, voice_env, monkeypatch):
++    monkeypatch.setenv("TGV_LISTEN", "127.0.0.1:9")
++    assert TOKEN not in adapter_module._forward_ringing_call_sync(UpdatePhoneCall(PhoneCallRequested()))
++
++
++@pytest.fixture
++def calls(adapter_module, monkeypatch):
++    seen = {"callback": [], "forward": []}
++    monkeypatch.setattr(adapter_module, "_request_call_back_sync", lambda caller: seen["callback"].append(caller) or "placed")
++    seen["answer"] = "accepted"
++    monkeypatch.setattr(adapter_module, "_forward_ringing_call_sync", lambda update: seen["forward"].append(update) or seen["answer"])
++    return seen
++
++
++@pytest.mark.asyncio
++async def test_a_missed_call_from_the_owner_triggers_exactly_one_callback(adapter_module, calls):
++    await make_adapter(adapter_module)._handle_raw_update(missed())
++    assert calls["callback"] == [OWNER]
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize("update", [missed(out=True), missed(user="42"), missed(user=SPARE), missed(video=True)])
++async def test_other_missed_calls_are_ignored(adapter_module, calls, update):
++    await make_adapter(adapter_module)._handle_raw_update(update)
++    await make_adapter(adapter_module, allowed=("*",))._handle_raw_update(missed(user="42"))
++    assert calls["callback"] == []
++
++
++@pytest.mark.asyncio
++async def test_a_ring_from_the_owner_is_forwarded_and_acknowledged(adapter_module, calls, fake_telethon):
++    client = RecordingClient()
++    update = UpdatePhoneCall(PhoneCallRequested(call_id=77, access_hash=88))
++    await make_adapter(adapter_module, client=client)._handle_raw_update(update)
++    assert calls["forward"] == [update]
++    assert len(client.requests) == 1
++    peer = client.requests[0].peer
++    assert (peer.id, peer.access_hash) == (77, 88)
++
++
++@pytest.mark.asyncio
++async def test_no_acknowledgement_unless_the_sidecar_took_the_call(adapter_module, calls, fake_telethon):
++    client = RecordingClient()
++    for word in ("http_403", "http_409", "http_429", "unreachable", "unavailable"):
++        calls["answer"] = word
++        await make_adapter(adapter_module, client=client)._handle_raw_update(UpdatePhoneCall(PhoneCallRequested()))
++    assert len(calls["forward"]) == 5 and client.requests == []
++
++
++@pytest.mark.asyncio
++@pytest.mark.parametrize(
++    "call",
++    [
++        PhoneCallRequested(admin_id=42),
++        PhoneCallRequested(admin_id=int(SPARE)),
++        PhoneCallRequested(participant_id=42),
++        PhoneCallRequested(video=True),
++        PhoneCallWaiting(),
++        PhoneCallDiscarded(),
++    ],
++)
++async def test_rings_that_are_not_for_the_assistant_from_the_owner_are_never_forwarded(adapter_module, calls, fake_telethon, call):
++    client = RecordingClient()
++    await make_adapter(adapter_module, client=client)._handle_raw_update(UpdatePhoneCall(call))
++    await make_adapter(adapter_module, allowed=("*",), client=client)._handle_raw_update(UpdatePhoneCall(PhoneCallRequested(admin_id=42)))
++    assert calls["forward"] == [] and client.requests == []
++
++
++@pytest.mark.asyncio
++async def test_a_failing_acknowledgement_or_forward_never_escapes(adapter_module, calls, fake_telethon, monkeypatch):
++    await make_adapter(adapter_module, client=RecordingClient(error=RuntimeError("flood")))._handle_raw_update(UpdatePhoneCall(PhoneCallRequested()))
++    await make_adapter(adapter_module, client=None)._handle_raw_update(UpdatePhoneCall(PhoneCallRequested()))
++
++    def boom(update):
++        raise RuntimeError("x")
++
++    monkeypatch.setattr(adapter_module, "_forward_ringing_call_sync", boom)
++    await make_adapter(adapter_module, client=RecordingClient())._handle_raw_update(UpdatePhoneCall(PhoneCallRequested()))
++    await make_adapter(adapter_module)._handle_raw_update(object())
++
++
++class RegistrationClient:
++    def __init__(self, fail_raw=False):
++        self.added, self.fail_raw = [], fail_raw
++
++    def add_event_handler(self, fn, event):
++        if fn.__name__ == "_handle_raw_update" and self.fail_raw:
++            raise RuntimeError("no raw updates")
++        self.added.append((fn.__name__, type(event).__name__, getattr(event, "types", None)))
++
++    async def start(self, **kwargs):
++        return self
++
++    async def get_me(self):
++        return SimpleNamespace(id=int(SPARE))
++
++
++def install_fake_events(monkeypatch):
++    class NewMessage:
++        def __init__(self, incoming=False):
++            self.incoming = incoming
++
++    class Raw:
++        def __init__(self, types=None):
++            self.types = types
++
++    telethon, tl, types = ModuleType("telethon"), ModuleType("telethon.tl"), ModuleType("telethon.tl.types")
++    events = ModuleType("telethon.events")
++    events.NewMessage, events.Raw = NewMessage, Raw
++    types.UpdateNewMessage, types.UpdatePhoneCall = UpdateNewMessage, UpdatePhoneCall
++    telethon.events, telethon.tl, tl.types = events, tl, types
++    for name, module in {"telethon": telethon, "telethon.events": events, "telethon.tl": tl, "telethon.tl.types": types}.items():
++        monkeypatch.setitem(sys.modules, name, module)
++
++
++async def connect(adapter_module, client):
++    async def idle(_client):
++        return None
++
++    a = make_adapter(adapter_module)
++    a._acquire_session_lock = lambda: None
++    a._client = client
++    a._mark_connected = lambda: None
++    a._run_client_loop = idle
++    a.phone = a.two_factor_password = ""
++    return await a._connect_locked()
++
++
++@pytest.mark.asyncio
++async def test_connecting_registers_messages_and_both_raw_update_types(adapter_module, monkeypatch):
++    install_fake_events(monkeypatch)
++    client = RegistrationClient()
++    assert await connect(adapter_module, client)
++    assert [name for name, _, _ in client.added] == ["_handle_new_message", "_handle_raw_update"]
++    assert client.added[1][2] == (UpdateNewMessage, UpdatePhoneCall)
++
++
++@pytest.mark.asyncio
++async def test_a_failure_attaching_the_voice_hooks_never_breaks_messaging(adapter_module, monkeypatch):
++    install_fake_events(monkeypatch)
++    client = RegistrationClient(fail_raw=True)
++    assert await connect(adapter_module, client)
++    assert [name for name, _, _ in client.added] == ["_handle_new_message"]
++
++
++@pytest.mark.asyncio
++async def test_a_failing_acknowledgement_does_not_escape_the_ring_handler_itself(adapter_module, calls, fake_telethon):
++    a = make_adapter(adapter_module, client=RecordingClient(error=RuntimeError("flood")))
++    await a._handle_phone_call_update(UpdatePhoneCall(PhoneCallRequested()))
++    assert len(calls["forward"]) == 1
++
++
++@pytest.mark.asyncio
++async def test_the_assistants_own_account_is_never_answered_even_if_it_is_allowlisted(adapter_module, calls, fake_telethon):
++    client = RecordingClient()
++    a = make_adapter(adapter_module, allowed=(OWNER, SPARE), client=client)
++    await a._handle_phone_call_update(UpdatePhoneCall(PhoneCallRequested(admin_id=int(SPARE), participant_id=int(SPARE))))
++    await a._handle_raw_update(missed(user=SPARE))
++    assert calls["forward"] == [] and calls["callback"] == [] and client.requests == []

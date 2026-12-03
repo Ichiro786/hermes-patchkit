@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -eu
+here="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+cd "$here"
+exec env -u PYTHONPATH -u VIRTUAL_ENV -u HERMES_HOME PYTHONDONTWRITEBYTECODE=1 "$here/.venv/bin/python" -s -m tgvoice "$@"
